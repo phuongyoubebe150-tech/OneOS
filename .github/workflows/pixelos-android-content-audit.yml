@@ -1,0 +1,311 @@
+name: PixelOS Android Content Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixelos-android-content-audit
+  cancel-in-progress: false
+
+jobs:
+  android-content-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          df -h "$RUNNER_TEMP"
+
+          AVAILABLE=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          REQUIRED=$((7 * 1024 * 1024))
+
+          if [ "$AVAILABLE" -lt "$REQUIRED" ]; then
+            echo "::error::Insufficient disk space."
+            exit 1
+          fi
+
+      - name: Download PixelOS image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/pixelos-content-audit"
+          cd "$RUNNER_TEMP/pixelos-content-audit"
+
+          curl --fail --location \
+            --retry 3 \
+            --retry-delay 5 \
+            --connect-timeout 30 \
+            --max-time 5400 \
+            --output image.img.gz \
+            "https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download"
+
+          test -s image.img.gz
+          ls -lh image.img.gz
+
+      - name: Verify SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$RUNNER_TEMP/pixelos-content-audit"
+
+          EXPECTED="4362ae40bb217d9a51934d5e48f6678d460c0152327f74db654f3c4f9930f7ca"
+          ACTUAL=$(sha256sum image.img.gz | awk '{print $1}')
+
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
+
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::SHA-256 mismatch. Image rejected."
+            exit 1
+          fi
+
+          echo "SHA-256 verification: PASS"
+
+      - name: Decompress verified image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$RUNNER_TEMP/pixelos-content-audit"
+
+          gzip -t image.img.gz
+          gzip -dc image.img.gz > image.raw
+
+          test -s image.raw
+          rm -f image.img.gz
+
+          echo "GZIP integrity: PASS"
+          stat -c "Image size: %s bytes" image.raw
+          file image.raw
+
+      - name: Install read-only inspection tools
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs
+
+      - name: Inspect Android image content
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - "$RUNNER_TEMP/pixelos-content-audit/image.raw" \
+            "$RUNNER_TEMP/pixelos-content-audit/android-content-report.txt" <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          image = sys.argv[1]
+          report_path = Path(sys.argv[2])
+
+          def debugfs(command):
+              result = subprocess.run(
+                  ["debugfs", "-R", command, image],
+                  capture_output=True,
+                  text=True,
+                  timeout=60
+              )
+              return (result.stdout + result.stderr).strip()
+
+          def write_section(report, title, content):
+              report.write("\n")
+              report.write("=" * 72 + "\n")
+              report.write(title + "\n")
+              report.write("=" * 72 + "\n")
+              report.write(content[:30000] + "\n")
+
+          directories = [
+              "/",
+              "/system",
+              "/system/system",
+              "/system/etc",
+              "/system/etc/init",
+              "/system/etc/vintf",
+              "/system/etc/selinux",
+              "/system_ext",
+              "/system_ext/etc",
+              "/product",
+              "/product/etc",
+              "/vendor",
+              "/vendor/etc",
+              "/vendor/etc/init",
+              "/vendor/etc/vintf",
+              "/vendor/etc/selinux",
+              "/apex",
+              "/etc",
+          ]
+
+          property_files = [
+              "/system/build.prop",
+              "/system/system/build.prop",
+              "/system/system/system/build.prop",
+              "/vendor/build.prop",
+              "/product/build.prop",
+              "/system_ext/build.prop",
+          ]
+
+          config_files = [
+              "/system/etc/vintf/manifest.xml",
+              "/system/etc/vintf/compatibility_matrix.xml",
+              "/system/etc/vintf/manifest/manifest.xml",
+              "/vendor/etc/vintf/manifest.xml",
+              "/vendor/etc/vintf/compatibility_matrix.xml",
+              "/vendor/etc/vintf/manifest/manifest.xml",
+              "/system/etc/init/hw/init.rc",
+              "/system/etc/init/hw/init.usb.rc",
+              "/vendor/etc/init/hw/init.rc",
+              "/vendor/etc/fstab",
+              "/vendor/etc/selinux/plat_sepolicy.cil",
+              "/vendor/etc/selinux/vendor_sepolicy.cil",
+              "/system/etc/selinux/plat_sepolicy.cil",
+          ]
+
+          prop_prefixes = (
+              "ro.build.",
+              "ro.system.",
+              "ro.product.",
+              "ro.vendor.",
+              "ro.boot.",
+              "ro.hardware",
+              "ro.board.",
+              "ro.soc.",
+              "ro.product.cpu.",
+              "ro.system.product.cpu.",
+          )
+
+          xml_terms = (
+              "manifest",
+              "compatibility-matrix",
+              "<hal",
+              "</hal",
+              "<name>",
+              "<version>",
+              "<fqname>",
+              "target-level",
+              "kernel",
+              "sepolicy",
+              "vendor",
+              "system",
+          )
+
+          with report_path.open("w", encoding="utf-8") as report:
+              report.write("PIXEL OS ANDROID CONTENT AUDIT\n")
+              report.write("Image: OneOS_PixelOS17_POCOF7\n")
+              report.write("Target for research: Samsung Galaxy A24 SM-A245F\n")
+              report.write("Inspection mode: debugfs read-only commands\n")
+              report.write("No image mounting or execution performed.\n")
+
+              write_section(
+                  report,
+                  "1. IMAGE INFORMATION",
+                  f"Image size: {Path(image).stat().st_size} bytes"
+              )
+
+              for directory in directories:
+                  result = debugfs(f"ls -l {directory}")
+                  write_section(
+                      report,
+                      f"2. DIRECTORY LISTING: {directory}",
+                      result
+                  )
+
+              for path in property_files:
+                  raw = debugfs(f"cat {path}")
+                  selected = [
+                      line for line in raw.splitlines()
+                      if line.startswith(prop_prefixes)
+                  ]
+
+                  content = "\n".join(selected) if selected else (
+                      "No matching readable properties found. "
+                      "The path may not exist or may be empty."
+                  )
+
+                  write_section(
+                      report,
+                      f"3. BUILD PROPERTIES: {path}",
+                      content
+                  )
+
+              for path in config_files:
+                  raw = debugfs(f"cat {path}")
+
+                  if "File not found" in raw or "Command not found" in raw:
+                      content = "File not available at this path."
+                  elif path.endswith(".xml") or path.endswith(".cil"):
+                      selected = [
+                          line for line in raw.splitlines()
+                          if any(term in line.lower() for term in xml_terms)
+                      ]
+                      content = "\n".join(selected[:250])
+                      if not content:
+                          content = "No matching XML/CIL entries found."
+                  else:
+                      content = "\n".join(raw.splitlines()[:250])
+
+                  write_section(
+                      report,
+                      f"4. PLATFORM CONFIGURATION: {path}",
+                      content
+                  )
+
+              write_section(
+                  report,
+                  "5. COMPATIBILITY STATUS",
+                  "\n".join([
+                      "Galaxy A24 compatibility: NOT TESTED",
+                      "Kernel compatibility: NOT TESTED",
+                      "Vendor/HAL compatibility: NOT TESTED",
+                      "VINTF compatibility: NOT TESTED",
+                      "SELinux compatibility: NOT TESTED",
+                      "Boot compatibility: NOT TESTED",
+                      "Flash/install: NOT PERFORMED",
+                      "Source code changes: NONE",
+                  ])
+              )
+
+          print(report_path.read_text(encoding="utf-8"))
+          print(f"\nReport saved: {report_path}")
+          PY
+
+      - name: Publish audit summary
+        if: always()
+        shell: bash
+        run: |
+          REPORT="$RUNNER_TEMP/pixelos-content-audit/android-content-report.txt"
+
+          {
+            echo "## PixelOS Android Content Audit"
+            echo ""
+
+            if [ -f "$REPORT" ]; then
+              cat "$REPORT"
+            else
+              echo "Audit report was not generated."
+            fi
+
+            echo ""
+            echo "### Safety"
+            echo "- Image execution: NOT PERFORMED"
+            echo "- Image modification: NOT PERFORMED"
+            echo "- Phone modification: NOT PERFORMED"
+            echo "- Flash/install: NOT PERFORMED"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup temporary data
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/pixelos-content-audit"
+          echo "Temporary data cleanup completed."
