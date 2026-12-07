@@ -1,0 +1,210 @@
+name: PixelOS Image Structural Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixelos-image-structural-audit
+  cancel-in-progress: false
+
+jobs:
+  structural-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Runner information:"
+          uname -a
+          df -h "$RUNNER_TEMP"
+
+          AVAILABLE=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          REQUIRED=$((7 * 1024 * 1024))
+
+          if [ "$AVAILABLE" -lt "$REQUIRED" ]; then
+            echo "::error::Less than 7 GiB available. Stopping safely."
+            exit 1
+          fi
+
+      - name: Download PixelOS image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/pixelos-audit"
+          cd "$RUNNER_TEMP/pixelos-audit"
+
+          URL="https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download"
+          FILE="OneOS_PixelOS17_POCOF7.img.gz"
+
+          curl --fail --location \
+            --retry 3 \
+            --retry-delay 5 \
+            --connect-timeout 30 \
+            --max-time 5400 \
+            --output "$FILE" \
+            "$URL"
+
+          test -s "$FILE"
+          echo "Downloaded file:"
+          ls -lh "$FILE"
+
+      - name: Verify SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pixelos-audit"
+
+          EXPECTED="4362ae40bb217d9a51934d5e48f6678d460c0152327f74db654f3c4f9930f7ca"
+          ACTUAL=$(sha256sum OneOS_PixelOS17_POCOF7.img.gz | awk '{print $1}')
+
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
+
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::SHA-256 mismatch. Image rejected."
+            exit 1
+          fi
+
+          echo "SHA-256 verification: PASS"
+
+      - name: Stream and inspect image structure
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - "$RUNNER_TEMP/pixelos-audit/OneOS_PixelOS17_POCOF7.img.gz" <<'PY'
+          import gzip
+          import struct
+          import sys
+          from pathlib import Path
+
+          path = sys.argv[1]
+          header = bytearray()
+          total = 0
+          chunk_size = 8 * 1024 * 1024
+
+          print("Starting streaming decompression.")
+          print("No extracted image will be written to disk.")
+
+          with gzip.open(path, "rb") as stream:
+              while True:
+                  data = stream.read(chunk_size)
+                  if not data:
+                      break
+
+                  if len(header) < 4096:
+                      needed = 4096 - len(header)
+                      header.extend(data[:needed])
+
+                  total += len(data)
+
+          print("Gzip stream integrity: PASS")
+          print(f"Uncompressed stream size: {total} bytes")
+          print(f"Uncompressed stream size: {total / (1024**3):.3f} GiB")
+
+          h = bytes(header)
+          print(f"Header bytes inspected: {len(h)}")
+          print(f"First 32 bytes: {h[:32].hex()}")
+
+          image_type = "UNKNOWN"
+          details = []
+
+          if len(h) >= 28 and h[:4] == bytes.fromhex("3aff26ed"):
+              image_type = "ANDROID_SPARSE"
+              fields = struct.unpack_from("<IHHHHIIII", h, 0)
+              _, major, minor, file_hdr, chunk_hdr, block_size, total_blocks, total_chunks, checksum = fields
+              details.extend([
+                  f"Sparse version: {major}.{minor}",
+                  f"File header size: {file_hdr}",
+                  f"Chunk header size: {chunk_hdr}",
+                  f"Block size: {block_size}",
+                  f"Total blocks: {total_blocks}",
+                  f"Total chunks: {total_chunks}",
+                  f"Declared expanded size: {block_size * total_blocks} bytes",
+                  f"Image checksum field: 0x{checksum:08x}",
+              ])
+
+          elif len(h) >= 520 and h[512:520] == b"EFI PART":
+              image_type = "GPT_DISK_IMAGE"
+              details.append("GPT signature found at LBA 1.")
+
+          elif len(h) >= 2048 and h[1080:1082] == bytes.fromhex("53ef"):
+              image_type = "EXT4_FILESYSTEM"
+              sb = h[1024:2048]
+              blocks_low = struct.unpack_from("<I", sb, 4)[0]
+              log_block_size = struct.unpack_from("<I", sb, 24)[0]
+              blocks_high = struct.unpack_from("<I", sb, 0x150)[0]
+              blocks = blocks_low | (blocks_high << 32)
+              block_size = 1024 << log_block_size
+              details.extend([
+                  f"ext4 block size: {block_size}",
+                  f"ext4 block count: {blocks}",
+                  f"Filesystem declared size: {blocks * block_size} bytes",
+              ])
+
+          elif len(h) >= 1028 and h[1024:1028] == bytes.fromhex("e2e1f5e0"):
+              image_type = "EROFS_FILESYSTEM"
+              details.append("EROFS superblock magic found at offset 1024.")
+
+          elif len(h) >= 512 and h[510:512] == bytes.fromhex("55aa"):
+              image_type = "MBR_OR_PARTITIONED_IMAGE"
+              details.append("MBR signature found.")
+
+          print(f"Detected image type: {image_type}")
+          for item in details:
+              print(item)
+
+          report_path = Path(path).parent / "audit-result.txt"
+
+          with report_path.open("w", encoding="utf-8") as report:
+              report.write(f"Image type: {image_type}\n")
+              report.write(f"Uncompressed size: {total} bytes\n")
+              report.write("Gzip integrity: PASS\n")
+              for item in details:
+                  report.write(item + "\n")
+
+          print(f"Audit report saved: {report_path}")
+          PY
+
+      - name: Publish audit summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## PixelOS Image Structural Audit"
+            echo ""
+            echo "- Image: OneOS_PixelOS17_POCOF7.img.gz"
+            echo "- Source: OneOS SourceForge mirror"
+            echo "- Expected SHA-256: \`4362ae40bb217d9a51934d5e48f6678d460c0152327f74db654f3c4f9930f7ca\`"
+            echo "- Device target: Samsung Galaxy A24 SM-A245F"
+            echo "- Host OS: One UI 8 / Android 16"
+            echo ""
+
+            if [ -f "$RUNNER_TEMP/pixelos-audit/audit-result.txt" ]; then
+              echo "### Inspection result"
+              cat "$RUNNER_TEMP/pixelos-audit/audit-result.txt"
+            else
+              echo "Inspection did not produce a complete report."
+            fi
+
+            echo ""
+            echo "### Compatibility status"
+            echo "- Galaxy A24 compatibility: NOT TESTED"
+            echo "- Overlay compatibility: NOT TESTED"
+            echo "- Flash/install: NOT PERFORMED"
+            echo "- Source code changes: NONE"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary image data
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/pixelos-audit"
+          echo "Temporary image data cleanup completed."
