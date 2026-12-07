@@ -1,0 +1,373 @@
+name: PixelOS Complete Image and Android Platform Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixelos-complete-image-platform-audit
+  cancel-in-progress: false
+
+jobs:
+  complete-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+
+          AVAILABLE=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          REQUIRED=$((8 * 1024 * 1024))
+
+          if [ "$AVAILABLE" -lt "$REQUIRED" ]; then
+            echo "::error::At least 8 GiB free space is required. Stopping safely."
+            exit 1
+          fi
+
+      - name: Download PixelOS image once
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/pixelos-complete-audit"
+          cd "$RUNNER_TEMP/pixelos-complete-audit"
+
+          curl --fail --location \
+            --retry 3 \
+            --retry-delay 5 \
+            --connect-timeout 30 \
+            --max-time 5400 \
+            --output image.img.gz \
+            "https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download"
+
+          test -s image.img.gz
+          echo "Download completed."
+          ls -lh image.img.gz
+
+      - name: Verify SHA-256 and gzip integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pixelos-complete-audit"
+
+          EXPECTED="4362ae40bb217d9a51934d5e48f6678d460c0152327f74db654f3c4f9930f7ca"
+          ACTUAL=$(sha256sum image.img.gz | awk '{print $1}')
+
+          echo "Expected SHA-256: $EXPECTED"
+          echo "Actual SHA-256:   $ACTUAL"
+
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::SHA-256 mismatch. Image rejected."
+            exit 1
+          fi
+
+          gzip -t image.img.gz
+          echo "SHA-256: PASS"
+          echo "GZIP integrity: PASS"
+
+      - name: Decompress verified image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pixelos-complete-audit"
+
+          gzip -dc image.img.gz > image.raw
+          test -s image.raw
+
+          echo "Decompression: PASS"
+          stat -c "Expanded image size: %s bytes" image.raw
+          file image.raw
+
+          rm -f image.img.gz
+
+      - name: Install read-only inspection tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs
+
+      - name: Complete filesystem and Android platform audit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - "$RUNNER_TEMP/pixelos-complete-audit/image.raw" \
+            "$RUNNER_TEMP/pixelos-complete-audit/complete-audit-report.txt" <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          image = sys.argv[1]
+          report_path = Path(sys.argv[2])
+
+          def run_cmd(args, timeout=120):
+              try:
+                  p = subprocess.run(
+                      args,
+                      capture_output=True,
+                      text=True,
+                      timeout=timeout
+                  )
+                  return (
+                      f"EXIT CODE: {p.returncode}\n"
+                      + p.stdout
+                      + p.stderr
+                  )
+              except Exception as exc:
+                  return f"COMMAND ERROR: {exc}\n"
+
+          def debugfs(command):
+              return run_cmd(
+                  ["debugfs", "-R", command, image],
+                  timeout=60
+              )
+
+          def section(title, content):
+              report.write("\n" + "=" * 76 + "\n")
+              report.write(title + "\n")
+              report.write("=" * 76 + "\n")
+              report.write(content[:24000] + "\n")
+
+          with report_path.open("w", encoding="utf-8") as report:
+              report.write("PIXEL OS COMPLETE IMAGE & ANDROID PLATFORM AUDIT\n")
+              report.write("Target research device: Samsung Galaxy A24 SM-A245F\n")
+              report.write("Device codename: a24\n")
+              report.write("Device SoC: MediaTek MT6789\n")
+              report.write("Current host environment: One UI 8 / Android 16\n")
+              report.write("Image target stated by distributor: POCO F7 / onyx\n")
+              report.write("Audit mode: READ-ONLY\n")
+
+              section(
+                  "1. IMAGE FILE INFORMATION",
+                  run_cmd(["file", image])
+                  + run_cmd(["stat", "-c", "Size: %s bytes", image])
+              )
+
+              section(
+                  "2. EXT4 SUPERBLOCK",
+                  run_cmd(["dumpe2fs", "-h", image])
+              )
+
+              section(
+                  "3. READ-ONLY FILESYSTEM CONSISTENCY CHECK",
+                  run_cmd(["e2fsck", "-fn", image], timeout=180)
+              )
+
+              section(
+                  "4. ROOT DIRECTORY AND VENDOR LINK",
+                  debugfs("ls -l /")
+                  + "\n--- STAT /vendor ---\n"
+                  + debugfs("stat /vendor")
+                  + "\n--- ROOT SYSTEM DIRECTORY ---\n"
+                  + debugfs("ls -l /system")
+                  + "\n--- /system/vendor ---\n"
+                  + debugfs("ls -l /system/vendor")
+                  + "\n--- /system/system/vendor ---\n"
+                  + debugfs("ls -l /system/system/vendor")
+              )
+
+              directory_candidates = [
+                  "/system",
+                  "/system/system",
+                  "/system_ext",
+                  "/product",
+                  "/vendor",
+                  "/apex",
+                  "/system/etc",
+                  "/system/etc/init",
+                  "/system/etc/vintf",
+                  "/system/etc/selinux",
+                  "/system/vendor",
+                  "/system/vendor/etc",
+                  "/system/vendor/etc/init",
+                  "/system/vendor/etc/vintf",
+                  "/system/vendor/etc/selinux",
+                  "/system/system/vendor",
+                  "/system/system/vendor/etc",
+                  "/system/system/vendor/etc/vintf",
+                  "/system/system/vendor/etc/init",
+                  "/system/system/vendor/etc/selinux",
+              ]
+
+              for path in directory_candidates:
+                  section(
+                      "DIRECTORY INSPECTION: " + path,
+                      debugfs("ls -l " + path)
+                  )
+
+              property_candidates = [
+                  "/system/build.prop",
+                  "/system/system/build.prop",
+                  "/system/system/system/build.prop",
+                  "/vendor/build.prop",
+                  "/system/vendor/build.prop",
+                  "/system/system/vendor/build.prop",
+                  "/product/build.prop",
+                  "/system_ext/build.prop",
+              ]
+
+              property_filter = (
+                  "^(ro\\.build\\.|ro\\.product\\.|ro\\.system\\.|"
+                  "ro\\.vendor\\.|ro\\.product\\.cpu\\.|"
+                  "ro\\.build\\.version\\.)"
+              )
+
+              for path in property_candidates:
+                  raw = debugfs("cat " + path)
+                  selected = []
+                  for line in raw.splitlines():
+                      if line.startswith("EXIT CODE:"):
+                          continue
+                      import re
+                      if re.search(property_filter, line):
+                          selected.append(line)
+
+                  section(
+                      "BUILD PROPERTIES: " + path,
+                      "\n".join(selected) if selected else
+                      "No matching properties found or file inaccessible.\n"
+                      + raw[:3000]
+                  )
+
+              important_files = [
+                  "/system/etc/vintf/manifest.xml",
+                  "/system/etc/vintf/compatibility_matrix.xml",
+                  "/system/etc/vintf/compatibility_matrix.1.xml",
+                  "/system/vendor/etc/vintf/manifest.xml",
+                  "/system/vendor/etc/vintf/compatibility_matrix.xml",
+                  "/system/system/vendor/etc/vintf/manifest.xml",
+                  "/system/system/vendor/etc/vintf/compatibility_matrix.xml",
+                  "/system/etc/init/hw/init.rc",
+                  "/system/vendor/etc/fstab",
+                  "/system/vendor/etc/fstab.mt6789",
+                  "/system/vendor/etc/selinux",
+                  "/system/etc/selinux/plat_sepolicy.cil",
+              ]
+
+              for path in important_files:
+                  section(
+                      "IMPORTANT ANDROID FILE: " + path,
+                      debugfs("stat " + path)
+                  )
+
+              init_candidates = [
+                  "/system/etc/init/hw/init.rc",
+                  "/system/vendor/etc/init",
+                  "/system/system/vendor/etc/init",
+              ]
+
+              for path in init_candidates:
+                  section(
+                      "INIT CONFIGURATION: " + path,
+                      debugfs("cat " + path)
+                  )
+
+              vintf_candidates = [
+                  "/system/etc/vintf/manifest.xml",
+                  "/system/etc/vintf/compatibility_matrix.xml",
+                  "/system/vendor/etc/vintf/manifest.xml",
+                  "/system/system/vendor/etc/vintf/manifest.xml",
+              ]
+
+              for path in vintf_candidates:
+                  section(
+                      "VINTF CONTENT: " + path,
+                      debugfs("cat " + path)
+                  )
+
+              section(
+                  "5. SELINUX FILESYSTEM CANDIDATES",
+                  debugfs("ls -l /system/etc/selinux")
+                  + "\n"
+                  + debugfs("ls -l /system/vendor/etc/selinux")
+                  + "\n"
+                  + debugfs("ls -l /system/system/vendor/etc/selinux")
+              )
+
+              section(
+                  "6. KERNEL AND BOOT IMAGE CANDIDATES",
+                  "\n".join(
+                      path + "\n" + debugfs("stat " + path)
+                      for path in [
+                          "/boot.img",
+                          "/vendor_boot.img",
+                          "/dtbo.img",
+                          "/init_boot.img",
+                          "/system/boot.img",
+                          "/system/vendor_boot.img",
+                          "/system/dtbo.img",
+                          "/system/init_boot.img",
+                          "/system/lib/modules",
+                          "/system/vendor/lib/modules",
+                          "/system/system/vendor/lib/modules",
+                      ]
+                  )
+              )
+
+              section(
+                  "7. FINAL RESEARCH LIMITATIONS",
+                  "\n".join([
+                      "Image integrity: evaluated by SHA-256 and gzip checks.",
+                      "Filesystem consistency: evaluated read-only.",
+                      "Android framework content: inspected where accessible.",
+                      "Vendor symlink: target must be established from actual metadata.",
+                      "Kernel compatibility with Galaxy A24: NOT TESTED.",
+                      "MT6789 HAL compatibility: NOT TESTED.",
+                      "A24 boot image compatibility: NOT TESTED.",
+                      "A24 partition layout compatibility: NOT TESTED.",
+                      "A24 display, camera, audio, modem and sensor compatibility: NOT TESTED.",
+                      "Overlay compatibility: NOT TESTED.",
+                      "Bootloader/root state: NOT TESTED.",
+                      "Flash/install: NOT PERFORMED.",
+                      "Device partitions: NOT ACCESSED.",
+                      "Source code changes: NONE.",
+                  ])
+              )
+
+          print(report_path.read_text(encoding="utf-8"))
+          PY
+
+      - name: Publish consolidated audit summary
+        if: always()
+        shell: bash
+        run: |
+          REPORT="$RUNNER_TEMP/pixelos-complete-audit/complete-audit-report.txt"
+
+          {
+            echo "# PixelOS Complete Image & Android Platform Audit"
+            echo ""
+            echo "- Target research device: Samsung Galaxy A24 SM-A245F"
+            echo "- Device codename: a24"
+            echo "- SoC: MediaTek MT6789"
+            echo "- Image: OneOS PixelOS 17 POCO F7"
+            echo "- Expected SHA-256: \`4362ae40bb217d9a51934d5e48f6678d460c0152327f74db654f3c4f9930f7ca\`"
+            echo "- Audit type: read-only"
+            echo ""
+
+            if [ -f "$REPORT" ]; then
+              cat "$REPORT"
+            else
+              echo "Audit report was not generated. Check the failed workflow step."
+            fi
+
+            echo ""
+            echo "## Safety"
+            echo "- No phone connection or device partition access"
+            echo "- No flashing or installation"
+            echo "- No source code modification"
+            echo "- No overlay generation"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove all temporary image data
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/pixelos-complete-audit"
+          echo "Temporary image data cleanup completed."
