@@ -1,0 +1,97 @@
+name: PixelOS Image Fetch and Verify
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixelos-image-fetch-verify
+  cancel-in-progress: false
+
+jobs:
+  fetch-and-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Check available disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h .
+          AVAILABLE=$(df -Pk . | awk 'NR==2 {print $4}')
+          REQUIRED=$((8 * 1024 * 1024))
+          if [ "$AVAILABLE" -lt "$REQUIRED" ]; then
+            echo "Insufficient disk space."
+            exit 1
+          fi
+
+      - name: Download PixelOS image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          URL="https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download"
+          FILE="OneOS_PixelOS17_POCOF7.img.gz"
+
+          mkdir -p "$RUNNER_TEMP/pixelos"
+          cd "$RUNNER_TEMP/pixelos"
+
+          curl --fail --location \
+            --retry 3 \
+            --retry-delay 5 \
+            --connect-timeout 30 \
+            --max-time 5400 \
+            --output "$FILE" \
+            "$URL"
+
+          test -s "$FILE"
+          ls -lh "$FILE"
+
+      - name: Verify SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd "$RUNNER_TEMP/pixelos"
+
+          EXPECTED="4362ae40bb217d9a51934d5e48f6678d460c0152327f74db654f3c4f9930f7ca"
+          ACTUAL=$(sha256sum OneOS_PixelOS17_POCOF7.img.gz | awk '{print $1}')
+
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
+
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::SHA-256 verification failed."
+            exit 1
+          fi
+
+          echo "SHA-256 verification passed."
+
+      - name: Verify gzip integrity
+        shell: bash
+        run: |
+          set -euo pipefail
+          gzip -t "$RUNNER_TEMP/pixelos/OneOS_PixelOS17_POCOF7.img.gz"
+          echo "Gzip integrity passed."
+
+      - name: Record verification result
+        shell: bash
+        run: |
+          {
+            echo "## PixelOS image verification"
+            echo "- Image: OneOS_PixelOS17_POCOF7.img.gz"
+            echo "- Source: OneOS SourceForge mirror"
+            echo "- SHA-256: verified"
+            echo "- Gzip integrity: passed"
+            echo "- Device compatibility: NOT TESTED"
+            echo "- Overlay compatibility: NOT TESTED"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary image
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/pixelos"
