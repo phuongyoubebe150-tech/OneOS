@@ -1,0 +1,207 @@
+name: PixelOS Filesystem Deep Audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixelos-filesystem-deep-audit
+  cancel-in-progress: false
+
+jobs:
+  filesystem-audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Check runner capacity
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h "$RUNNER_TEMP"
+
+          AVAILABLE=$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
+          REQUIRED=$((7 * 1024 * 1024))
+
+          if [ "$AVAILABLE" -lt "$REQUIRED" ]; then
+            echo "::error::Insufficient disk space. Need at least 7 GiB."
+            exit 1
+          fi
+
+      - name: Download image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p "$RUNNER_TEMP/pixelos-deep-audit"
+          cd "$RUNNER_TEMP/pixelos-deep-audit"
+
+          curl --fail --location \
+            --retry 3 \
+            --retry-delay 5 \
+            --connect-timeout 30 \
+            --max-time 5400 \
+            --output image.img.gz \
+            "https://sourceforge.net/projects/oneos-mirror/files/images/OneOS_PixelOS17_POCOF7.img.gz/download"
+
+          test -s image.img.gz
+          ls -lh image.img.gz
+
+      - name: Verify SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pixelos-deep-audit"
+
+          EXPECTED="4362ae40bb217d9a51934d5e48f6678d460c0152327f74db654f3c4f9930f7ca"
+          ACTUAL=$(sha256sum image.img.gz | awk '{print $1}')
+
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
+
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::SHA-256 mismatch. Image rejected."
+            exit 1
+          fi
+
+          echo "SHA-256: PASS"
+
+      - name: Decompress verified image
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pixelos-deep-audit"
+
+          gzip -t image.img.gz
+          gzip -dc image.img.gz > image.raw
+
+          test -s image.raw
+          rm -f image.img.gz
+
+          echo "Decompression and gzip integrity: PASS"
+          ls -lh image.raw
+          file image.raw
+
+      - name: Install filesystem inspection tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y e2fsprogs
+
+      - name: Inspect EXT4 metadata and Android directories
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd "$RUNNER_TEMP/pixelos-deep-audit"
+
+          IMAGE="$RUNNER_TEMP/pixelos-deep-audit/image.raw"
+          REPORT="$RUNNER_TEMP/pixelos-deep-audit/deep-audit.txt"
+
+          {
+            echo "PIXEL OS FILESYSTEM DEEP AUDIT"
+            echo "=============================="
+            echo ""
+            echo "Image: OneOS_PixelOS17_POCOF7"
+            echo "Device target: Samsung Galaxy A24 SM-A245F"
+            echo "Host: One UI 8 / Android 16"
+            echo ""
+
+            echo "1. IMAGE INFORMATION"
+            echo "--------------------"
+            stat -c "Image size: %s bytes" "$IMAGE"
+            file "$IMAGE"
+            echo ""
+
+            echo "2. EXT4 SUPERBLOCK"
+            echo "------------------"
+            sudo dumpe2fs -h "$IMAGE" 2>&1 || true
+            echo ""
+
+            echo "3. READ-ONLY EXT4 CONSISTENCY CHECK"
+            echo "----------------------------------"
+            sudo e2fsck -fn "$IMAGE" 2>&1
+            echo "e2fsck exit code: $?"
+            echo ""
+
+            echo "4. ROOT DIRECTORY"
+            echo "-----------------"
+            sudo debugfs -R "ls -l /" "$IMAGE" 2>&1 || true
+            echo ""
+
+            echo "5. ANDROID DIRECTORY CANDIDATES"
+            echo "-------------------------------"
+
+            for DIR in \
+              /system \
+              /system/system \
+              /system_ext \
+              /product \
+              /vendor \
+              /apex \
+              /etc \
+              /bin \
+              /init
+            do
+              echo ""
+              echo "### $DIR"
+              sudo debugfs -R "ls -l $DIR" "$IMAGE" 2>&1 || true
+            done
+
+            echo ""
+            echo "6. BUILD PROPERTY CANDIDATES"
+            echo "----------------------------"
+
+            for PROP in \
+              /system/build.prop \
+              /system/system/build.prop \
+              /system/system/system/build.prop \
+              /vendor/build.prop \
+              /product/build.prop \
+              /system_ext/build.prop
+            do
+              echo ""
+              echo "### $PROP"
+              sudo debugfs -R "cat $PROP" "$IMAGE" 2>/dev/null \
+                | grep -E '^(ro\.build\.|ro\.product\.|ro\.system\.|ro\.vendor\.|ro\.product\.cpu\.abi|ro\.build\.version\.sdk)' \
+                | head -n 100 || true
+            done
+
+            echo ""
+            echo "7. COMPATIBILITY STATUS"
+            echo "-----------------------"
+            echo "Galaxy A24 compatibility: NOT TESTED"
+            echo "Kernel compatibility: NOT TESTED"
+            echo "Vendor/HAL compatibility: NOT TESTED"
+            echo "Overlay compatibility: NOT TESTED"
+            echo "Flash/install: NOT PERFORMED"
+            echo "Source code changes: NONE"
+
+          } > "$REPORT" 2>&1
+
+          cat "$REPORT"
+
+      - name: Publish audit summary
+        if: always()
+        shell: bash
+        run: |
+          REPORT="$RUNNER_TEMP/pixelos-deep-audit/deep-audit.txt"
+
+          {
+            echo "## PixelOS Filesystem Deep Audit"
+            echo ""
+            if [ -f "$REPORT" ]; then
+              cat "$REPORT"
+            else
+              echo "Deep audit did not produce a report."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup temporary image
+        if: always()
+        shell: bash
+        run: |
+          rm -rf "$RUNNER_TEMP/pixelos-deep-audit"
+          echo "Temporary image data removed."
